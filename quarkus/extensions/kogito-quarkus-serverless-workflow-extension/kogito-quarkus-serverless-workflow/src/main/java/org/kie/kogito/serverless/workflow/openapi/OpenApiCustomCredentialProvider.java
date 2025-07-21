@@ -24,7 +24,7 @@ import java.util.Optional;
 import org.eclipse.microprofile.config.ConfigProvider;
 import org.kie.kogito.serverless.workflow.openapi.cachemanagement.CachedTokens;
 import org.kie.kogito.serverless.workflow.openapi.cachemanagement.TokenEvictionHandler;
-import org.kie.kogito.serverless.workflow.openapi.cachemanagement.TokenExpirationPolicy;
+import org.kie.kogito.serverless.workflow.openapi.persistence.DatabaseTokenCache;
 import org.kie.kogito.serverless.workflow.openapi.utils.CacheUtils;
 import org.kie.kogito.serverless.workflow.openapi.utils.ConfigReaderUtils;
 import org.kie.kogito.serverless.workflow.openapi.utils.OidcClientUtils;
@@ -32,7 +32,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
 
 import io.quarkiverse.openapi.generator.providers.ConfigCredentialsProvider;
 import io.quarkiverse.openapi.generator.providers.CredentialsContext;
@@ -47,6 +46,7 @@ import jakarta.annotation.Priority;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Alternative;
 import jakarta.enterprise.inject.Specializes;
+import jakarta.inject.Inject;
 import jakarta.ws.rs.core.HttpHeaders;
 
 import static io.quarkiverse.openapi.generator.providers.AbstractAuthProvider.getHeaderName;
@@ -63,29 +63,26 @@ import static io.quarkiverse.openapi.generator.providers.AbstractAuthProvider.ge
 @Specializes
 @Priority(200)
 public class OpenApiCustomCredentialProvider extends ConfigCredentialsProvider {
-    private static final String CANONICAL_EXCHANGE_TOKEN_PROPERTY_NAME = "sonataflow.security.auth.%s.exchange-token";
-
     private static final Logger LOGGER = LoggerFactory.getLogger(OpenApiCustomCredentialProvider.class);
+    public static final String LOG_PREFIX_STARTING_TOKEN_EXCHANGE = "STARTING TOKEN EXCHANGE";
+    public static final String LOG_PREFIX_COMPLETED_TOKEN_EXCHANGE = "COMPLETED TOKEN EXCHANGE";
+    public static final String LOG_PREFIX_FAILED_TOKEN_EXCHANGE = "FAILED TOKEN EXCHANGE";
 
-    // Cache for storing token pairs - key format: processInstanceId:authName
-    private Cache<String, CachedTokens> tokenCache;
+    @Inject
+    DatabaseTokenCache tokenCache;
 
     @PostConstruct
     public void initCache() {
-        this.tokenCache = Caffeine.newBuilder()
-                .maximumSize(1000)
-                // Use custom expiration policy based on token expiration time
-                .expireAfter(new TokenExpirationPolicy())
-                // Set up eviction listener for callbacks
-                .removalListener(new TokenEvictionHandler(this).createRemovalListener())
-                .build();
+        // Set up the removal listener to maintain existing monitoring functionality
+        tokenCache.setRemovalListener(new TokenEvictionHandler(this).createRemovalListener());
+        LOGGER.info("Database token cache initialized with eviction handler");
     }
 
     @Override
     public Optional<String> getOauth2BearerToken(CredentialsContext input) {
         LOGGER.debug("Calling OpenApiCustomCredentialProvider.getOauth2BearerToken for {}", input.getAuthName());
         String authorizationHeaderName = Optional.ofNullable(getHeaderName(input.getOpenApiSpecId(), input.getAuthName())).orElse(HttpHeaders.AUTHORIZATION);
-        Optional<Boolean> exchangeToken = ConfigReaderUtils.getExchangeTokenPropertyeValue(input);
+        Optional<Boolean> exchangeToken = ConfigReaderUtils.getExchangeTokenPropertyValue(input);
         String accessToken = null;
 
         if (exchangeToken.isPresent() && exchangeToken.get()) {
@@ -105,15 +102,22 @@ public class OpenApiCustomCredentialProvider extends ConfigCredentialsProvider {
                     tokenCache.invalidate(cacheKey);
                 }
             }
-            if (accessToken == null) {
-                LOGGER.debug("Exchanging tokens and caching in '{}' ...", cacheKey);
 
-                accessToken = input.getRequestContext().getHeaderString(authorizationHeaderName);
-                if (accessToken == null || accessToken.isBlank()) {
-                    throw new ConfigurationException(
-                            "An access token is required in the header %s (default is %s) but none was provided".formatted(authorizationHeaderName, HttpHeaders.AUTHORIZATION));
+            if (accessToken == null) {
+                cachedTokens = tokenCache.getIfPresent(cacheKey);
+                if (cachedTokens != null && !cachedTokens.isExpiredNow()) {
+                    LOGGER.info("Using token cached - cache key '{}'", cacheKey);
+                    accessToken = cachedTokens.getAccessToken();
+                } else {
+                    LOGGER.info("Performing token exchange for cache key '{}'", cacheKey);
+
+                    accessToken = input.getRequestContext().getHeaderString(authorizationHeaderName);
+                    if (accessToken == null || accessToken.isBlank()) {
+                        throw new ConfigurationException(
+                                "An access token is required in the header %s (default is %s) but none was provided".formatted(authorizationHeaderName, HttpHeaders.AUTHORIZATION));
+                    }
+                    accessToken = performTokenExchange(accessToken, OidcClientUtils.getExchangeTokenClient(input.getAuthName()), input, cacheKey);
                 }
-                accessToken = performTokenExchange(accessToken, OidcClientUtils.getExchangeTokenClient(input.getAuthName()), input, cacheKey);
             }
 
         }
@@ -125,13 +129,16 @@ public class OpenApiCustomCredentialProvider extends ConfigCredentialsProvider {
                 .getValue("quarkus.oidc-client.%s.grant.type".formatted(input.getAuthName()), OidcClientConfig.Grant.Type.class);
 
         try {
+            LOGGER.info("{} - Cache key: {}, Thread: {}", LOG_PREFIX_STARTING_TOKEN_EXCHANGE, cacheKey, Thread.currentThread().getName());
             Tokens tokens = exchangeTokenClient.getTokens(Collections.singletonMap(
                     OidcClientUtils.getExchangeTokenProperty(exchangeTokenGrantType), token)).await().indefinitely();
             CacheUtils.cacheTokens(this.tokenCache, cacheKey, tokens);
+            LOGGER.info("{} - Cache key: {}, Thread: {}", LOG_PREFIX_COMPLETED_TOKEN_EXCHANGE, cacheKey, Thread.currentThread().getName());
+
             return tokens.getAccessToken();
 
         } catch (OidcClientException e) {
-            LOGGER.error("Error while exchanging oauth2 token for cache key '{}'. Using original token.", cacheKey, e);
+            LOGGER.error("{} - Cache key: {}, Thread: {}, Error: {}", LOG_PREFIX_FAILED_TOKEN_EXCHANGE, cacheKey, Thread.currentThread().getName(), e.getMessage());
             return token;
         }
     }
